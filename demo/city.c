@@ -333,8 +333,8 @@ static void BuildCity(void)
             int n = (j/BLOCK)*GRID + i/BLOCK, mask = 0;
             for (int d = 0; d < 4; d++) if (hasDir[n][d]) mask |= 1 << d;
             if (degree[n] == 4) AddInst(&roadM[RM_CROSS], i, j, 0, 1);
-            else if (degree[n] == 3) AddInst(&roadM[RM_T], i, j, FitRotation((1 << DIR_E) | (1 << DIR_W) | (1 << DIR_N), mask), 1);
-            else AddInst(&roadM[RM_BEND], i, j, FitRotation((1 << DIR_E) | (1 << DIR_N), mask), 1);
+            else if (degree[n] == 3) AddInst(&roadM[RM_T], i, j, FitRotation((1 << DIR_E) | (1 << DIR_W) | (1 << DIR_S), mask), 1);
+            else AddInst(&roadM[RM_BEND], i, j, FitRotation((1 << DIR_S) | (1 << DIR_W), mask), 1);
         } else if (row) {
             AddInst(&roadM[RM_STRAIGHT], i, j, 0, 1);
             if (i%BLOCK == 2) { AddInst(&roadM[RM_LIGHT], i, j + 0.45f, 0, 1); AddInst(&roadM[RM_LIGHT], i, j - 0.45f, 180, 1); }
