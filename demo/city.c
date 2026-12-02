@@ -14,14 +14,14 @@
 #define EXPORT EMSCRIPTEN_KEEPALIVE
 // URL の ?cam=0..2&cars=N&seed=N を読む
 EM_JS(int, QueryParam, (int which, int def), {
-    const k = ['cam', 'cars', 'seed', 'dbg', 'w', 'lod', 'peds', 'fcam'][which];
+    const k = ['cam', 'cars', 'seed', 'dbg', 'w', 'lod', 'peds', 'fcam', 'fov'][which];
     if (typeof location === 'undefined') return def;
     const v = new URLSearchParams(location.search).get(k);
     return v === null ? def : (parseInt(v) | 0);
 });
 #else
 #define EXPORT
-static int QueryParam(int which, int def) { static const char *names[] = { "CAM", "CARS", "SEED", "DBG", "W", "LOD", "PEDS", "FCAM" };
+static int QueryParam(int which, int def) { static const char *names[] = { "CAM", "CARS", "SEED", "DBG", "W", "LOD", "PEDS", "FCAM", "FOV" };
     const char *e = getenv(names[which]); return e ? atoi(e) : def; }
 #endif
 
@@ -1016,6 +1016,7 @@ static Rectangle ButtonRect(int i) { return (Rectangle){ (float)(screenW - CAM_C
 // 自車の前方カメラ（フロントガラス上部あたり、少し下向き）。VLA の入力画像に相当する
 static RenderTexture2D frontRT = { 0 };
 static int frontW = 0, frontH = 0;
+static float frontHFov = 90;               // 前方カメラの水平画角（度）。16:9 で 35mm 換算 約 18mm
 static unsigned char *frontPixels = NULL;   // vla_capture() の結果（RGBA、上から下）
 static long frameNo = 0;
 
@@ -1026,7 +1027,7 @@ static Camera3D FrontCamera(const Car *ego)
     c.position = (Vector3){ ego->pos.x + f.x*ego->len*0.12f, 0.155f, ego->pos.z + f.z*ego->len*0.12f };
     c.target = (Vector3){ c.position.x + f.x*4.0f, 0.03f, c.position.z + f.z*4.0f };
     c.up = (Vector3){ 0, 1, 0 };
-    c.fovy = 50;
+    c.fovy = 2*atanf(tanf(frontHFov*0.5f*DEG2RAD)*9/16)*RAD2DEG;   // 16:9 の水平画角から垂直画角へ
     c.projection = CAMERA_PERSPECTIVE;
     return c;
 }
@@ -1368,6 +1369,7 @@ int main(void)
     // 前方カメラ（?fcam=幅 で解像度、0 でワイプなし。高さは 16:9）
     frontW = Clamp(QueryParam(7, 320), 0, 1280); frontH = frontW*9/16;
     if (frontW > 0) frontRT = LoadRenderTexture(frontW, frontH);
+    frontHFov = Clamp(QueryParam(8, 90), 30, 150);   // ?fov=水平画角（度）
 
     cam.up = (Vector3){ 0, 1, 0 };
     cam.projection = CAMERA_PERSPECTIVE;
