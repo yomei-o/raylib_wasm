@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raylib wasm - autonomous city demo</title>
+<style>
+  html, body { margin: 0; background: #0c0d14; color: #ccd; font-family: system-ui, sans-serif; }
+  main { display: flex; flex-direction: column; align-items: center; padding: 16px; gap: 10px; }
+  canvas { width: min(960px, 100vw - 32px); aspect-ratio: 960 / 540; background: #000; touch-action: none; outline: none; }
+  #info { font-size: 13px; opacity: .8; }
+  .links { font-size: 12px; opacity: .65; }
+  a { color: #8af; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="canvas" tabindex="1" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="info">loading…</div>
+  <div class="links">
+    <a href="?renderer=gl">WebGL版</a> / <a href="?renderer=sw">ソフトウェア版</a> / <a href="?">自動</a>
+    ・ <a href="./">ボールのデモ</a>
+    ・ 3D モデル: <a href="https://kenney.nl">Kenney</a> City Kit / Car Kit (CC0)
+  </div>
+</main>
+<script src="loader.js"></script>
+<script>startRaylib('city');</script>
+</body>
+</html>

@@ -1,23 +1,47 @@
 # raylib_wasm
 
-[raylib](https://github.com/raysan5/raylib) を Emscripten で WebAssembly にビルドしたデモ。
-**WebGL があってもなくても動く**ように、2 種類のバイナリを用意して実行時に自動で切り替えます。
+[raylib](https://github.com/raysan5/raylib) を Emscripten で WebAssembly にビルドしたデモ集。
+**WebGL があってもなくても動く**ように、各デモを 2 種類のバイナリにして実行時に自動で切り替えます。
 
-デモ: https://yomei-o.github.io/raylib_wasm/
+- ボールのデモ: https://yomei-o.github.io/raylib_wasm/
+- 自動運転の街のデモ: https://yomei-o.github.io/raylib_wasm/city.html
 
 | ファイル | レンダラ | 描画先 |
 |---|---|---|
-| `docs/raylib_gl.{js,wasm}` | `GRAPHICS_API_OPENGL_ES2` | WebGL 1.0 |
-| `docs/raylib_sw.{js,wasm}` | `GRAPHICS_API_OPENGL_SOFTWARE` (rlsw) | Canvas 2D (`putImageData`) |
+| `docs/<app>_gl.{js,wasm}` | `GRAPHICS_API_OPENGL_ES2` | WebGL 1.0 |
+| `docs/<app>_sw.{js,wasm}` | `GRAPHICS_API_OPENGL_SOFTWARE` (rlsw) | Canvas 2D (`putImageData`) |
 
-`docs/index.html` は判定用のキャンバスで `getContext('webgl')` を試し、使えれば WebGL 版、使えなければソフトウェア版を読み込みます。
+`docs/loader.js` は判定用のキャンバスで `getContext('webgl')` を試し、使えれば WebGL 版、使えなければソフトウェア版を読み込みます。
 URL に `?renderer=gl` / `?renderer=sw` を付けると手動で切り替えられます。
 
-## デモ内容
+## 自動運転の街 (`demo/city.c`)
 
-- 回転する 3D キューブ + グリッド
-- 重力で跳ねるボール（クリック / タッチ押しっぱなしで追加、右クリック / スペースでリセット）
-- 使用中のレンダラ名・FPS を表示
+碁盤目の街を車が走り回り、1 台（自車 / ego）を自動運転車として可視化します。
+
+- **街**: [Kenney](https://kenney.nl) の City Kit (Roads / Commercial / Suburban) と Car Kit の 3D モデル（CC0）。中心部はビル、外側は住宅地
+- **交通**: 左側通行、交差点ごとの信号サイクル（青 8 秒・黄 2 秒・全赤 1 秒）、IDM による追従走行、黄信号での停止/通過判断、右折車は対向の直進・左折車に譲る、交差点内で止まらない（先が詰まっていたら進入しない）、詰まったまま 3 秒たったら経路を引き直す
+- **自車の表示**: 予定経路（緑の帯）、周辺車両の検知枠（赤=先行車 / 黄=近い / 水色=検知範囲内）、距離と速度のラベル、次の信号、速度・状態（CRUISE / FOLLOW / STOP (RED) / YIELD …）
+- **信号機** は Kenney のキットにないので、柱と横型の灯器（左から 青・黄・赤）を手続き的に描画
+- **カメラ**: CHASE（自車の後ろ）/ ORBIT（ドラッグで回転・ホイールで拡大縮小）/ TOP（自車の真上）。画面右上のボタンか 1/2/3・C キー。スペースで一時停止
+
+URL パラメータ: `?cam=0|1|2`、`?cars=N`（台数、既定 44、最大 96）、`?seed=N`（街と車の配置）、`?lod=0|1`
+
+### ソフトウェア描画の高速化
+
+rlsw は CPU で描くので三角形数がそのまま速度に効きます（解像度はほとんど効かない）。ソフトウェア版では次を入れて、1 フレーム 80〜160ms → 約 31ms（WASM、Node で計測）にしています。
+
+- 視錐台カリング（全レンダラ共通）
+- 遠景の LOD: 家は「壁の箱 + 切妻屋根」、ビルは「箱 + 階ごとの窓の帯」、車は「車体 + 8 角柱タイヤ」→ さらに遠くは「箱 2 つ」。色は読み込み時にモデルの三角形を走査して、壁（垂直面）と屋根（上向き面）のテクスチャ平均色を面積で重み付けして求める
+- raylib を `-O3 -msimd128 -msse4.1` でビルド（rlsw の SSE4.1 経路が WASM SIMD に変換される）
+- 住宅地の家を 6 割程度にして残りは庭木
+
+### 検証用のビルド（ネイティブ）
+
+`demo/city.c` は `-DSIMTEST`（描画なしで 20 分走らせて、車の重なり・停滞時間を数える）と `-DBENCH`（カメラごとの描画時間）でもビルドできます。raylib を `PLATFORM_MEMORY` + `GRAPHICS_API_OPENGL_SOFTWARE` でネイティブビルドしてリンクします。
+
+## ボール (`demo/balls.c`)
+
+回転する 3D キューブ + 重力で跳ねるボール（クリック / タッチ押しっぱなしで追加、右クリック / スペースでリセット）。
 
 ## ビルド
 
@@ -28,10 +52,15 @@ sh build.sh            # emsdk の場所は EMSDK=/path/to/emsdk で指定（既
 cd docs && python -m http.server 8000   # http://localhost:8000/
 ```
 
-raylib は `raylib/` にサブモジュールとして入っています。Make/CMake は使わず、`build.sh` で `rcore rshapes rtextures rtext rmodels raudio` を直接 `emcc` してから静的ライブラリにまとめています。
+raylib は `raylib/` にサブモジュールとして入っています。Make/CMake は使わず、`build.sh` で `rcore rshapes rtextures rtext rmodels raudio` を直接 `emcc` してから静的ライブラリにまとめています（作り直すときは `build/` を消す）。
+3D モデル（`assets/`）は `file_packager` で `docs/assets.data` にまとめ、WebGL 版・ソフトウェア版の両方が `--pre-js` で同じファイルを読みます。
 
 ### ハマりどころ（build.sh で対処済み）
 
 - **Windows で rlsw.h が見つからない**: rlsw.h は `#include __FILE__` で自分自身を再読込するが、Windows の clang は `__FILE__` を `raylib/src\external/rlsw.h` のようにバックスラッシュ混じりで作るため失敗する。`raylib/src` 内で相対パスでコンパイルし、`-fmacro-prefix-map=.\=./ -I.` でパスを正規化している。
 - **ソフトウェア版で赤と青が逆になる**: rlsw の既定出力は BGRA だが、Canvas の `ImageData` は RGBA。`-DRLSW_FRAMEBUFFER_OUTPUT_BGRA=false` を付ける。
-- デモ側（`demo/main.c`）は `GRAPHICS_API_*` を定義しない。レンダラ種別は実行時に `rlGetVersion()` で判別する。
+- デモ側は `GRAPHICS_API_*` を定義しない。レンダラ種別は実行時に `rlGetVersion()` で判別する。
+
+## ライセンス
+
+- 3D モデル: Kenney (www.kenney.nl) — CC0。各キットの `License.txt` を `assets/*/` に同梱
