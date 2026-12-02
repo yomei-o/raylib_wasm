@@ -13,13 +13,13 @@
 #include <emscripten/emscripten.h>
 // URL の ?cam=0..2&cars=N&seed=N を読む
 EM_JS(int, QueryParam, (int which, int def), {
-    const k = ['cam', 'cars', 'seed', 'dbg', 'w', 'lod'][which];
+    const k = ['cam', 'cars', 'seed', 'dbg', 'w', 'lod', 'peds'][which];
     if (typeof location === 'undefined') return def;
     const v = new URLSearchParams(location.search).get(k);
     return v === null ? def : (parseInt(v) | 0);
 });
 #else
-static int QueryParam(int which, int def) { static const char *names[] = { "CAM", "CARS", "SEED", "DBG", "W", "LOD" };
+static int QueryParam(int which, int def) { static const char *names[] = { "CAM", "CARS", "SEED", "DBG", "W", "LOD", "PEDS" };
     const char *e = getenv(names[which]); return e ? atoi(e) : def; }
 #endif
 
@@ -48,8 +48,8 @@ static int LeftDir(int d) { return (d + 3) & 3; }
 static int Opp(int d) { return (d + 2) & 3; }
 
 enum { SIG_GREEN, SIG_YELLOW, SIG_RED };
-enum { ST_CRUISE, ST_FOLLOW, ST_RED, ST_YELLOW_STOP, ST_YIELD, ST_BLOCKED, ST_TURN };
-static const char *STATE_NAME[] = { "CRUISE", "FOLLOW", "STOP (RED)", "STOP (YELLOW)", "YIELD (RIGHT TURN)", "WAIT (BOX BLOCKED)", "TURNING" };
+enum { ST_CRUISE, ST_FOLLOW, ST_RED, ST_YELLOW_STOP, ST_YIELD, ST_YIELD_PED, ST_BLOCKED, ST_TURN };
+static const char *STATE_NAME[] = { "CRUISE", "FOLLOW", "STOP (RED)", "STOP (YELLOW)", "YIELD (RIGHT TURN)", "YIELD (PEDESTRIAN)", "WAIT (BOX BLOCKED)", "TURNING" };
 
 //----------------------------------------------------------------------------------
 // モデル
@@ -60,6 +60,8 @@ static const char *COMM_FILES[] = { "building-a", "building-b", "building-c", "b
 static const char *SKY_FILES[] = { "building-skyscraper-a", "building-skyscraper-b", "building-skyscraper-c", "building-skyscraper-d", "building-skyscraper-e" };
 static const char *SUB_FILES[] = { "building-type-a", "building-type-b", "building-type-c", "building-type-d", "building-type-e", "building-type-f", "building-type-h", "building-type-i", "building-type-j", "building-type-k", "building-type-l", "building-type-o", "building-type-p", "building-type-r", "building-type-s", "building-type-u" };
 static const char *TREE_FILES[] = { "tree-large", "tree-small", "planter" };
+static const char *PED_FILES[] = { "character-male-a", "character-male-b", "character-male-c", "character-male-d", "character-male-e", "character-male-f",
+                                   "character-female-a", "character-female-b", "character-female-c", "character-female-d", "character-female-e", "character-female-f" };
 static const char *CAR_FILES[] = { "sedan", "taxi", "suv", "van", "hatchback-sports", "sedan-sports", "delivery", "truck", "police", "ambulance", "garbage-truck", "suv-luxury" };
 #define NCOMM ((int)(sizeof(COMM_FILES)/sizeof(*COMM_FILES)))
 #define NSKY  ((int)(sizeof(SKY_FILES)/sizeof(*SKY_FILES)))
@@ -67,9 +69,13 @@ static const char *CAR_FILES[] = { "sedan", "taxi", "suv", "van", "hatchback-spo
 #define NTREE ((int)(sizeof(TREE_FILES)/sizeof(*TREE_FILES)))
 #define NCARM ((int)(sizeof(CAR_FILES)/sizeof(*CAR_FILES)))
 #define EGO_MODEL (NCARM - 1)
+#define NPEDM ((int)(sizeof(PED_FILES)/sizeof(*PED_FILES)))
 
 static Model roadM[RM_COUNT], commM[NCOMM], skyM[NSKY], subM[NSUB], treeM[NTREE], carM[NCARM];
 static float carLen[NCARM];
+static Model pedM[NPEDM];
+static ModelAnimation *pedAnims = NULL;
+static int pedAnimCount = 0, pedWalkAnim = -1, pedIdleAnim = -1;
 
 // 車の簡易モデル（遠景用）: 車体メッシュ + 8 角柱のタイヤ（元のタイヤは 1 本 332 三角形あって重い）
 typedef struct { int body; int wheelCount; BoundingBox wheel[4]; } CarLod;
@@ -79,14 +85,14 @@ static Material wheelMat;
 
 // 箱 LOD 用: モデルの外接箱と、壁（垂直面）・屋根（上向き面）のテクスチャ平均色
 typedef struct { BoundingBox bb; Color wall, roof; bool flat; } BoxInfo;
-static BoxInfo subBox[NSUB], commBox[NCOMM], skyBox[NSKY], carBox[NCARM];
+static BoxInfo subBox[NSUB], commBox[NCOMM], skyBox[NSKY], carBox[NCARM], pedBox[NPEDM];
 
 typedef struct { Model *m; const BoxInfo *box; Vector3 pos, center; float rot, scale, radius; } Inst;
 static Inst inst[2048];
 static int instCount = 0;
 
 // LOD を使う距離（ソフトウェア描画では三角形数が速度を決めるので近めから簡易モデル）
-static float lodDistBuilding = 1e9f, lodDistCar = 1e9f, lodDistHouse = 1e9f, lodDistCarBox = 1e9f;
+static float lodDistBuilding = 1e9f, lodDistCar = 1e9f, lodDistHouse = 1e9f, lodDistCarBox = 1e9f, lodDistPed = 1e9f;
 
 //----------------------------------------------------------------------------------
 // 視錐台カリング
@@ -565,6 +571,203 @@ static bool OncomingTraffic(int m, int din, const Car *self)
     return false;
 }
 
+//----------------------------------------------------------------------------------
+// 歩行者: 交差点の四隅（コーナー）を結ぶ歩道と横断歩道のグラフを歩き回る
+//----------------------------------------------------------------------------------
+#define MAX_PEDS    120
+#define CORNER_OFF  0.44f       // コーナー（歩道の角）の位置
+#define CROSS_OFF   0.44f       // 歩行者が歩く線（横断歩道の縞 0.3〜0.4 の外縁。右折車の後部が振り出しても当たらない位置）
+#define PED_SCALE   0.32f
+#define PED_SPEED   0.16f       // タイル/秒 ≒ 1.4m/s
+enum { PL_SIDEWALK, PL_CROSSWALK };
+typedef struct { int to, type, node, arm; } PedLink;
+static PedLink pedLinks[NODES*4][3];
+static int pedLinkCount[NODES*4];
+
+enum { PS_WALK, PS_WAIT };
+typedef struct {
+    int corner, prev;           // 今いる（向かっている区間の出発）コーナー、1 つ前のコーナー
+    PedLink link;               // 歩いている区間
+    Vector3 wp[4]; int nwp;     // 区間の折れ線
+    float s, speed, side;       // 折れ線上の位置、速度、左右のずれ
+    int state, model;
+    float animTime;
+    Vector3 pos, fwd;
+} Ped;
+static Ped peds[MAX_PEDS];
+static int pedCount = 0;
+
+static int CornerId(int n, int sx, int sz) { return n*4 + (sx > 0 ? 1 : 0) + (sz > 0 ? 2 : 0); }
+static Vector3 CornerPos(int c)
+{
+    Vector3 p = NodePos(c/4);
+    return (Vector3){ p.x + ((c & 1) ? CORNER_OFF : -CORNER_OFF), 0, p.z + ((c & 2) ? CORNER_OFF : -CORNER_OFF) };
+}
+static void AddPedLink(int from, int to, int type, int node, int arm)
+{
+    if (pedLinkCount[from] < 3) pedLinks[from][pedLinkCount[from]++] = (PedLink){ to, type, node, arm };
+}
+static void BuildPedGraph(void)
+{
+    for (int n = 0; n < NODES; n++) for (int q = 0; q < 4; q++) {
+        int sx = (q & 1) ? 1 : -1, sz = (q & 2) ? 1 : -1, c = n*4 + q;
+        int ax = sx > 0 ? DIR_E : DIR_W, az = sz > 0 ? DIR_S : DIR_N;
+        // X 側
+        if (hasDir[n][ax]) {
+            AddPedLink(c, CornerId(Neighbor(n, ax), -sx, sz), PL_SIDEWALK, n, ax);
+            if (degree[n] >= 3) AddPedLink(c, CornerId(n, sx, -sz), PL_CROSSWALK, n, ax);
+        } else AddPedLink(c, CornerId(n, sx, -sz), PL_SIDEWALK, n, ax);
+        // Z 側
+        if (hasDir[n][az]) {
+            AddPedLink(c, CornerId(Neighbor(n, az), sx, -sz), PL_SIDEWALK, n, az);
+            if (degree[n] >= 3) AddPedLink(c, CornerId(n, -sx, sz), PL_CROSSWALK, n, az);
+        } else AddPedLink(c, CornerId(n, -sx, sz), PL_SIDEWALK, n, az);
+    }
+}
+
+// 横断歩道の上を渡っている歩行者がいるか（交差点 n の腕 arm）
+static bool PedOnCrosswalk(int n, int arm)
+{
+    for (int i = 0; i < pedCount; i++) {
+        const Ped *p = &peds[i];
+        if (p->state == PS_WALK && p->link.type == PL_CROSSWALK && p->link.node == n && p->link.arm == arm) return true;
+    }
+    return false;
+}
+
+// 横断歩道の帯の上に車がいるか
+static bool CarInCrosswalk(int n, int arm)
+{
+    Vector3 c = NodePos(n), f = DIRV[arm], l = LeftOf(arm);
+    for (int i = 0; i < carCount; i++) {
+        Vector3 r = Vector3Subtract(cars[i].pos, c);
+        float along = Vector3DotProduct(r, f), lat = Vector3DotProduct(r, l);
+        if (fabsf(along - CROSS_OFF) < 0.3f && fabsf(lat) < 0.5f) return true;   // 停止線で止まっている車（中心 0.78）は含めない
+        // この腕へ曲がると決めた車・曲がっている最中の車（止まれないことがある）
+        const Car *o = &cars[i];
+        if (LaneTo(o->lane) == n && o->route[0] == arm && o->lane%4 != arm && (o->onTurn || o->committed)) return true;
+    }
+    return false;
+}
+
+// 歩行者用信号: 横断方向と平行な車の信号が青で、残り時間で渡り切れるときだけ渡り始める
+static bool PedCanStart(int n, int arm)
+{
+    int parallel = (arm == DIR_E || arm == DIR_W) ? DIR_S : DIR_E;   // 腕を横切る向き = 腕と直交する車の流れと平行
+    if (SignalState(n, parallel) != SIG_GREEN) return false;
+    float t = fmodf(simTime + sigOffset[n], CYCLE);
+    bool ew = (parallel == DIR_E || parallel == DIR_W);
+    float ph = ew ? t : fmodf(t + CYCLE*0.5f, CYCLE);
+    // 青の残り + 黄 2 秒 + 全赤 1 秒のうちに渡り切れるなら渡り始める（約 6 秒かかる）
+    return (8.0f - ph) + 3.0f > 2*CORNER_OFF/(PED_SPEED*0.85f) + 0.3f;
+}
+
+// 横断歩道の前で、歩行者用信号が青なのに待っている歩行者がいるか（曲がる車はここで譲る）
+static bool PedWaitingToCross(int n, int arm)
+{
+    bool any = false;
+    for (int i = 0; i < pedCount && !any; i++) {
+        const Ped *p = &peds[i];
+        any = (p->state == PS_WAIT && p->link.node == n && p->link.arm == arm);
+    }
+    return any && PedCanStart(n, arm);
+}
+
+static void PedStartLink(Ped *p, PedLink L)
+{
+    p->link = L;
+    Vector3 a = CornerPos(p->corner), b = CornerPos(L.to);
+    p->nwp = 0;
+    p->wp[p->nwp++] = a;
+    if (L.type == PL_CROSSWALK) {
+        // 角 → 横断歩道の端 → 反対側の端 → 角
+        Vector3 c = NodePos(L.node), f = DIRV[L.arm];
+        Vector3 a2 = Vector3Add(c, Vector3Scale(f, CROSS_OFF));
+        Vector3 la = Vector3Subtract(a, c), lb = Vector3Subtract(b, c);
+        // 腕と直交する成分だけ残す
+        Vector3 pa = Vector3Subtract(la, Vector3Scale(f, Vector3DotProduct(la, f)));
+        Vector3 pb = Vector3Subtract(lb, Vector3Scale(f, Vector3DotProduct(lb, f)));
+        // 横断歩道の両端は歩道の角（車線の外）に置く
+        p->wp[p->nwp++] = Vector3Add(a2, pa);
+        p->wp[p->nwp++] = Vector3Add(a2, pb);
+    }
+    p->wp[p->nwp++] = b;
+    p->s = 0;
+    p->state = (L.type == PL_CROSSWALK) ? PS_WAIT : PS_WALK;
+}
+
+static void PedChooseNext(Ped *p)
+{
+    int c = p->corner, n = pedLinkCount[c], opts[3], k = 0;
+    for (int i = 0; i < n; i++) if (pedLinks[c][i].to != p->prev) opts[k++] = i;
+    if (k == 0) for (int i = 0; i < n; i++) opts[k++] = i;
+    PedStartLink(p, pedLinks[c][opts[Rnd()%k]]);
+}
+
+static float PolyLen(const Ped *p)
+{
+    float L = 0;
+    for (int i = 0; i + 1 < p->nwp; i++) L += Vector3Distance(p->wp[i], p->wp[i + 1]);
+    return L;
+}
+
+static void PedPose(Ped *p)
+{
+    float s = p->s;
+    for (int i = 0; i + 1 < p->nwp; i++) {
+        float seg = Vector3Distance(p->wp[i], p->wp[i + 1]);
+        if (s <= seg || i + 2 == p->nwp) {
+            Vector3 d = seg > 1e-4f ? Vector3Scale(Vector3Subtract(p->wp[i + 1], p->wp[i]), 1.0f/seg) : p->fwd;
+            Vector3 side = { -d.z, 0, d.x };
+            p->pos = Vector3Add(Vector3Lerp(p->wp[i], p->wp[i + 1], seg > 0 ? Clamp(s/seg, 0, 1) : 0), Vector3Scale(side, p->side));
+            if (p->state == PS_WALK) p->fwd = d;
+            return;
+        }
+        s -= seg;
+    }
+}
+
+static void UpdatePed(Ped *p, float dt)
+{
+    if (p->state == PS_WAIT) {
+        // 横断歩道の手前で待つ: 歩行者信号が青で、横断歩道に車がいなければ渡る
+        p->fwd = Vector3Normalize(Vector3Subtract(p->wp[2], p->wp[1]));
+        if (PedCanStart(p->link.node, p->link.arm) && !CarInCrosswalk(p->link.node, p->link.arm)) p->state = PS_WALK;
+    } else {
+        p->s += p->speed*dt;
+        p->animTime += dt;
+        if (p->s >= PolyLen(p)) {
+            p->prev = p->corner;
+            p->corner = p->link.to;
+            PedChooseNext(p);
+        }
+    }
+    PedPose(p);
+}
+
+static void SpawnPeds(int count)
+{
+    pedCount = 0;
+    for (int i = 0; i < count && i < MAX_PEDS; i++) {
+        Ped *p = &peds[i];
+        memset(p, 0, sizeof(*p));
+        p->corner = Rnd()%(NODES*4);
+        p->prev = -1;
+        p->model = Rnd()%NPEDM;
+        p->speed = PED_SPEED*(0.85f + Rndf()*0.3f);
+        p->side = (Rndf() - 0.5f)*0.05f;
+        p->animTime = Rndf()*2.0f;
+        // 歩道区間の途中から始める
+        int tries = 0;
+        do { PedChooseNext(p); } while (p->link.type != PL_SIDEWALK && tries++ < 10);
+        p->state = PS_WALK;
+        p->s = Rndf()*PolyLen(p)*0.9f;
+        p->fwd = (Vector3){ 0, 0, 1 };
+        PedPose(p);
+        pedCount++;
+    }
+}
+
 static void UpdateCar(Car *c, float dt)
 {
     Seg segs[8];
@@ -586,6 +789,20 @@ static void UpdateCar(Car *c, float dt)
             break;
         }
     }
+    // 同じ車線から交差点に入った先行車（曲がる方向が違っても、交差点内で止まっていれば追従する）
+    {
+        int inLane = c->lane;
+        for (int i = 0; i < carCount; i++) {
+            Car *o = &cars[i];
+            if (o == c || !o->onTurn || o->lane != inLane) continue;
+            if (c->onTurn && o->route[0] == c->route[0]) continue;     // 同じ経路なら通常の判定で済む
+            float d = c->onTurn ? o->s - c->s : (LANE_LEN - c->s) + o->s;
+            if (d <= 0) continue;
+            float g = d - (c->len + o->len)*0.5f;
+            if (g < gap) { gap = g; leadV = o->v; c->leader = i; }
+        }
+    }
+
     // 交差点内で同じ車線に合流する車: 出口に近い方を先に行かせる
     if (c->onTurn) {
         int m = LaneTo(c->lane), din = c->lane%4, dout = c->route[0];
@@ -634,12 +851,20 @@ static void UpdateCar(Car *c, float dt)
                 }
                 else if (dout == RightDir(din) && OncomingTraffic(m, din, c)) { stopGap = distToStop; state = ST_YIELD; }
                 else if (dout != RightDir(din) && CrossingRightTurner(m, din, c)) { stopGap = distToStop; state = ST_YIELD; }
+                else if (dout != din && (PedOnCrosswalk(m, dout) || PedWaitingToCross(m, dout))) { stopGap = distToStop; state = ST_YIELD_PED; }
                 else if (distToStop < 0.05f) c->committed = true;
             }
         }
     } else {
-        int din = c->lane%4, dout = c->route[0];
-        if (din != dout) { v0 = fminf(v0, 0.6f); state = ST_TURN; }
+        int din = c->lane%4, dout = c->route[0], m = LaneTo(c->lane);
+        if (din != dout) {
+            v0 = fminf(v0, 0.6f); state = ST_TURN;
+            // 曲がった先の横断歩道を歩行者が渡っていたら、手前で待つ
+            if (PedOnCrosswalk(m, dout)) {
+                float stopS = TurnLen(m, din, dout) - 0.24f - c->len*0.5f;
+                if (c->s < stopS + 0.02f) { stopGap = fmaxf(stopS - c->s, 0.0f); state = ST_YIELD_PED; }
+            }
+        }
     }
 
     float acc = Idm(c->v, v0, gap, c->v - leadV);
@@ -672,6 +897,29 @@ static void UpdateCar(Car *c, float dt)
         }
     }
     UpdateCarPose(c);
+}
+
+// 歩行者の描画: 近くは歩きアニメーション付きのモデル、遠くは箱
+static void DrawPed(const Ped *p, float camDist)
+{
+    float yaw = atan2f(p->fwd.x, p->fwd.z)*RAD2DEG;
+    if (camDist > lodDistPed) {
+        const BoxInfo *b = &pedBox[p->model];
+        rlPushMatrix();
+        rlTranslatef(p->pos.x, 0, p->pos.z);
+        rlRotatef(yaw, 0, 1, 0);
+        DrawShadedBox((Vector3){ 0, 0.07f, 0 }, 0.07f, 0.12f, 0.05f, b->wall, true);
+        DrawShadedBox((Vector3){ 0, 0.16f, 0 }, 0.06f, 0.06f, 0.06f, (Color){ 240, 200, 170, 255 }, true);
+        rlPopMatrix();
+        return;
+    }
+    Model m = pedM[p->model];
+    int anim = (p->state == PS_WALK) ? pedWalkAnim : pedIdleAnim;
+    if (anim >= 0 && anim < pedAnimCount) {
+        float frame = fmodf(p->animTime*60.0f*(p->state == PS_WALK ? p->speed/PED_SPEED : 1.0f), (float)pedAnims[anim].keyframeCount);
+        UpdateModelAnimation(m, pedAnims[anim], frame);
+    }
+    DrawModelEx(m, p->pos, (Vector3){ 0, 1, 0 }, yaw, (Vector3){ PED_SCALE, PED_SCALE, PED_SCALE }, WHITE);
 }
 
 static void DrawCarModel(const Car *c, float camDist)
@@ -789,6 +1037,10 @@ static void UpdateCameraMode(float dt)
         cam.target = ego->pos;
         cam.position = Vector3Add(ego->pos, (Vector3){ 0.01f, 7.0f, 2.2f });
         cam.fovy = 45;
+        if ((dbg & 16) && pedCount > 0) {     // 確認用: 歩行者 0 番を近くから見る
+            cam.target = peds[0].pos;
+            cam.position = Vector3Add(peds[0].pos, (Vector3){ 0.6f, 0.7f, 0.9f });
+        }
     } else {
         Vector2 md = GetMouseDelta();
         bool overUi = GetMousePosition().y < 50;
@@ -815,7 +1067,11 @@ static void UpdateDrawFrame(void)
 
     if (!paused) {
         float sdt = dt*simSpeed*0.5f;
-        for (int step = 0; step < 2; step++) { simTime += sdt; for (int i = 0; i < carCount; i++) UpdateCar(&cars[i], sdt); }
+        for (int step = 0; step < 2; step++) {
+            simTime += sdt;
+            for (int i = 0; i < carCount; i++) UpdateCar(&cars[i], sdt);
+            for (int i = 0; i < pedCount; i++) UpdatePed(&peds[i], sdt);
+        }
     }
     UpdateCameraMode(dt);
 
@@ -861,6 +1117,18 @@ static void UpdateDrawFrame(void)
                 DrawOrientedBox(&cars[i], col);
             }
         }
+        // 歩行者（自車の近くは橙の検知枠）
+        for (int i = 0; i < pedCount; i++) {
+            float cd = CullSphere(Vector3Add(peds[i].pos, (Vector3){ 0, 0.1f, 0 }), 0.15f);
+            if (cd >= 0 && !(dbg & 8)) DrawPed(&peds[i], cd);
+            if (Vector3Distance(peds[i].pos, ego->pos) < 3.5f) {
+                rlPushMatrix();
+                rlTranslatef(peds[i].pos.x, 0, peds[i].pos.z);
+                rlRotatef(atan2f(peds[i].fwd.x, peds[i].fwd.z)*RAD2DEG, 0, 1, 0);
+                DrawCubeWires((Vector3){ 0, 0.11f, 0 }, 0.12f, 0.23f, 0.09f, (Color){ 255, 150, 30, 255 });
+                rlPopMatrix();
+            }
+        }
         DrawOrientedBox(ego, (Color){ 0, 255, 140, 255 });
         DrawCircle3D((Vector3){ ego->pos.x, 0.025f, ego->pos.z }, 3.5f, (Vector3){ 1, 0, 0 }, 90, (Color){ 0, 220, 255, 120 });
     EndMode3D();
@@ -877,11 +1145,22 @@ static void UpdateDrawFrame(void)
         DrawText(t, (int)sp.x - tw/2, (int)sp.y - 5, 10, (i == ego->leader) ? (Color){ 255, 120, 120, 255 } : RAYWHITE);
     }
 
+    for (int i = 0; i < pedCount; i++) {
+        float d = Vector3Distance(peds[i].pos, ego->pos);
+        if (d >= 3.5f) continue;
+        Vector2 sp = GetWorldToScreen(Vector3Add(peds[i].pos, (Vector3){ 0, 0.28f, 0 }), cam);
+        if (sp.x < 0 || sp.y < 0 || sp.x > screenW || sp.y > screenH) continue;
+        const char *t = TextFormat("PED %.0fm", d*TILE_M);
+        int tw = MeasureText(t, 10);
+        DrawRectangle((int)sp.x - tw/2 - 3, (int)sp.y - 7, tw + 6, 14, Fade(BLACK, 0.55f));
+        DrawText(t, (int)sp.x - tw/2, (int)sp.y - 5, 10, (Color){ 255, 180, 80, 255 });
+    }
+
     // HUD
     DrawRectangle(10, 10, 290, 50, Fade(BLACK, 0.55f));
     DrawText("AUTONOMOUS CITY DEMO", 18, 16, 16, RAYWHITE);
     const char *rname = rlGetVersion() == RL_OPENGL_SOFTWARE ? "Software (rlsw)" : "WebGL";
-    DrawText(TextFormat("%s  FPS %d  cars %d", rname, GetFPS(), carCount), 18, 38, 14, LIME);
+    DrawText(TextFormat("%s  FPS %d  cars %d  peds %d", rname, GetFPS(), carCount, pedCount), 18, 38, 14, LIME);
 
     int py = screenH - 118;
     DrawRectangle(10, py, 320, 108, Fade(BLACK, 0.6f));
@@ -913,6 +1192,7 @@ int main(void)
 {
     rngState = (unsigned int)QueryParam(2, 7);
     int nCars = Clamp(QueryParam(1, 44), 1, MAX_CARS);
+    int nPeds = Clamp(QueryParam(6, 48), 0, MAX_PEDS);
     camMode = QueryParam(0, CAM_CHASE)%CAM_COUNT;
     dbg = QueryParam(3, 0);
     screenW = Clamp(QueryParam(4, screenW), 320, 1920); screenH = screenW*9/16;
@@ -936,6 +1216,15 @@ int main(void)
     Image carTex = LoadImage("assets/cars/Textures/colormap.png");
     for (int i = 0; i < NCARM; i++) carBox[i] = AnalyzeModel(&carM[i], carTex);
     UnloadImage(carTex);
+    // 歩行者（全員同じ骨格なので、アニメーションは 1 人分を共有）
+    Image pedTex = LoadImage("assets/people/Textures/colormap.png");
+    for (int i = 0; i < NPEDM; i++) { pedM[i] = LoadKit("people", PED_FILES[i]); pedBox[i] = AnalyzeModel(&pedM[i], pedTex); }
+    UnloadImage(pedTex);
+    pedAnims = LoadModelAnimations("assets/people/character-male-a.glb", &pedAnimCount);
+    for (int i = 0; i < pedAnimCount; i++) {
+        if (strcmp(pedAnims[i].name, "walk") == 0) pedWalkAnim = i;
+        if (strcmp(pedAnims[i].name, "idle") == 0) pedIdleAnim = i;
+    }
     Image commTex = LoadImage("assets/commercial/Textures/colormap.png");
     for (int i = 0; i < NCOMM; i++) { commBox[i] = AnalyzeModel(&commM[i], commTex); commBox[i].flat = true; }
     for (int i = 0; i < NSKY; i++) { skyBox[i] = AnalyzeModel(&skyM[i], commTex); skyBox[i].flat = true; }
@@ -945,11 +1234,13 @@ int main(void)
     wheelMat.maps[MATERIAL_MAP_DIFFUSE].color = (Color){ 45, 45, 52, 255 };
     // ソフトウェア描画では遠くを簡易モデルに（?lod=0 で無効、?lod=1 で WebGL でも有効）
     int lodMode = QueryParam(5, rlGetVersion() == RL_OPENGL_SOFTWARE ? 1 : 0);
-    if (lodMode) { lodDistBuilding = 12.0f; lodDistCar = 2.5f; lodDistHouse = 8.0f; lodDistCarBox = 7.0f; }
+    if (lodMode) { lodDistBuilding = 12.0f; lodDistCar = 2.5f; lodDistHouse = 8.0f; lodDistCarBox = 7.0f; lodDistPed = 4.0f; }
 
     BuildNetwork();
     BuildCity();
     SpawnCars(nCars);
+    BuildPedGraph();
+    SpawnPeds(nPeds);
 
     cam.up = (Vector3){ 0, 1, 0 };
     cam.projection = CAMERA_PERSPECTIVE;
@@ -960,7 +1251,8 @@ int main(void)
 #if defined(SIMTEST)
     {
         const float dt = 1.0f/60;
-        int overlaps = 0, maxStuck = 0;
+        int overlaps = 0, maxStuck = 0, pedHits = 0, pedCrossings = 0, pedMaxWait = 0;
+        static float pedWait[MAX_PEDS];
         static float stuck[MAX_CARS];
         long passed = 0;
         int lastLane[MAX_CARS];
@@ -968,9 +1260,23 @@ int main(void)
         for (int f = 0; f < 60*60*20; f++) {        // 20 分
             simTime += dt;
             for (int i = 0; i < carCount; i++) UpdateCar(&cars[i], dt);
+            for (int i = 0; i < pedCount; i++) UpdatePed(&peds[i], dt);
+            // 歩行者と車の接触（車の向きに沿った矩形で判定）
+            for (int k = 0; k < pedCount; k++) for (int i = 0; i < carCount; i++) {
+                Vector3 r = Vector3Subtract(peds[k].pos, cars[i].pos);
+                float lon = Vector3DotProduct(r, cars[i].fwd), lat = fabsf(r.x*cars[i].fwd.z - r.z*cars[i].fwd.x);
+                if (fabsf(lon) < cars[i].len*0.5f && lat < 0.15f) {
+                    if (pedHits < 5) printf("ped hit t=%.1f ped %d (link %d node %d arm %d st %d) car %d (lane %d turn %d out %d st %d)\n", simTime, k, peds[k].link.type, peds[k].link.node, peds[k].link.arm, peds[k].state, i, cars[i].lane, cars[i].onTurn, cars[i].route[0], cars[i].state);
+                    pedHits++;
+                }
+            }
             for (int i = 0; i < carCount; i++) {
                 if (cars[i].lane != lastLane[i]) { passed++; lastLane[i] = cars[i].lane; }
                 stuck[i] = (cars[i].v < 0.01f) ? stuck[i] + dt : 0;
+                if (i == 0) for (int k = 0; k < pedCount; k++) {
+                    if (peds[k].state == PS_WAIT) { pedWait[k] += dt; if (pedWait[k] > pedMaxWait) pedMaxWait = (int)pedWait[k]; }
+                    else { if (pedWait[k] > 0) pedCrossings++; pedWait[k] = 0; }
+                }
                 if (stuck[i] > maxStuck) maxStuck = (int)stuck[i];
                 for (int j = i + 1; j < carCount; j++) {
                     float d = Vector3Distance(cars[i].pos, cars[j].pos);
@@ -989,7 +1295,7 @@ int main(void)
         float avgV = 0;
         for (int i = 0; i < carCount; i++) avgV += cars[i].v/carCount;
         for (int i = 0; i < carCount; i++) if (stuck[i] > 60) printf("stuck #%d %.0fs state %s lane %d(to node %d) turn %d s %.2f route %d leader %d gap %.2f\n", i, stuck[i], STATE_NAME[cars[i].state], cars[i].lane, LaneTo(cars[i].lane), cars[i].onTurn, cars[i].s, cars[i].route[0], cars[i].leader, cars[i].leaderGap);
-        printf("done: overlaps=%d  max stuck=%ds  lane changes=%ld  avg v=%.0f km/h\n", overlaps, maxStuck, passed, avgV*TILE_M*3.6f);
+        printf("done: overlaps=%d  max stuck=%ds  lane changes=%ld  avg v=%.0f km/h  ped hits=%d crossings=%d max ped wait=%ds\n", overlaps, maxStuck, passed, avgV*TILE_M*3.6f, pedHits, pedCrossings, pedMaxWait);
     }
 #elif defined(BENCH)
     // ネイティブ計測用: カメラごとに 30 フレームの平均時間
