@@ -19,11 +19,44 @@
   <div id="info">loading…</div>
   <div class="links">
     <a href="?renderer=gl">WebGL版</a> / <a href="?renderer=sw">ソフトウェア版</a> / <a href="?">自動</a>
+    ・ <a href="#" id="save">前方カメラ画像を保存</a>
     ・ <a href="./">ボールのデモ</a>
     ・ 3D モデル: <a href="https://kenney.nl">Kenney</a> City Kit / Car Kit (CC0)
   </div>
 </main>
 <script src="loader.js"></script>
-<script>startRaylib('city');</script>
+<script>
+startRaylib('city');
+
+// VLA 用: 自車の前方カメラ画像（ImageData, RGBA）を取る
+function getFrontCamera() {
+  const m = window.raylib;
+  if (!m) return null;
+  const p = m._vla_capture();
+  if (!p) return null;
+  const w = m._vla_width(), h = m._vla_height();
+  return new ImageData(new Uint8ClampedArray(m.HEAPU8.slice(p, p + w*h*4).buffer), w, h);
+}
+// 自車の状態（速度 km/h、走行状態、先行車距離、信号など）
+function getEgoState() {
+  const m = window.raylib;
+  return m ? JSON.parse(m.UTF8ToString(m._vla_state())) : null;
+}
+// 推論の間だけシミュレーションを止めるとき: setPaused(true / false)
+function setPaused(p) { window.raylib && window.raylib._vla_pause(p ? 1 : 0); }
+
+document.getElementById('save').onclick = (e) => {
+  e.preventDefault();
+  const img = getFrontCamera();
+  if (!img) return;
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  c.getContext('2d').putImageData(img, 0, 0);
+  const a = document.createElement('a');
+  a.download = `front_${getEgoState().t.toFixed(1)}s.png`;
+  a.href = c.toDataURL('image/png');
+  a.click();
+};
+</script>
 </body>
 </html>

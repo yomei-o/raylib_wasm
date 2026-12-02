@@ -57,7 +57,8 @@ for v in gl sw; do
   if [ $v = gl ]; then build_lib gl GRAPHICS_API_OPENGL_ES2 "-Os"
   else build_lib sw GRAPHICS_API_OPENGL_SOFTWARE "-O3 -msimd128 -msse4.1"; fi
   build_app balls $v
-  build_app city $v -O3 -s FORCE_FILESYSTEM=1 --pre-js build/assets_loader.js
+  build_app city $v -O3 -s FORCE_FILESYSTEM=1 --pre-js build/assets_loader.js \
+    -s EXPORTED_RUNTIME_METHODS=HEAPU8,UTF8ToString
 done
 
 # キャッシュ対策: loader.js がこの ID を js/wasm/data の URL に付ける

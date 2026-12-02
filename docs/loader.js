@@ -32,7 +32,8 @@ function startRaylib(app) {
       print: (t) => console.log(t),
       printErr: (t) => console.warn(t),
       setStatus: (t) => { if (t) info.textContent = t; },
-    }).then(() => {
+    }).then((mod) => {
+      window.raylib = mod;   // デモ側の API（city の vla_* など）を JS から呼べるように
       info.textContent = `${label}版で実行中`;
     }).catch((e) => {
       info.textContent = '起動に失敗: ' + e;

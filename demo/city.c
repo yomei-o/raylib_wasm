@@ -11,15 +11,17 @@
 #include <stdio.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
+#define EXPORT EMSCRIPTEN_KEEPALIVE
 // URL の ?cam=0..2&cars=N&seed=N を読む
 EM_JS(int, QueryParam, (int which, int def), {
-    const k = ['cam', 'cars', 'seed', 'dbg', 'w', 'lod', 'peds'][which];
+    const k = ['cam', 'cars', 'seed', 'dbg', 'w', 'lod', 'peds', 'fcam'][which];
     if (typeof location === 'undefined') return def;
     const v = new URLSearchParams(location.search).get(k);
     return v === null ? def : (parseInt(v) | 0);
 });
 #else
-static int QueryParam(int which, int def) { static const char *names[] = { "CAM", "CARS", "SEED", "DBG", "W", "LOD", "PEDS" };
+#define EXPORT
+static int QueryParam(int which, int def) { static const char *names[] = { "CAM", "CARS", "SEED", "DBG", "W", "LOD", "PEDS", "FCAM" };
     const char *e = getenv(names[which]); return e ? atoi(e) : def; }
 #endif
 
@@ -997,8 +999,8 @@ static void DrawRibbon(const Vector3 *pts, int n, float width, Color col)
 //----------------------------------------------------------------------------------
 // カメラ・UI
 //----------------------------------------------------------------------------------
-enum { CAM_CHASE, CAM_ORBIT, CAM_TOP, CAM_COUNT };
-static const char *CAM_NAME[CAM_COUNT] = { "CHASE", "ORBIT", "TOP" };
+enum { CAM_CHASE, CAM_ORBIT, CAM_TOP, CAM_FRONT, CAM_COUNT };
+static const char *CAM_NAME[CAM_COUNT] = { "CHASE", "ORBIT", "TOP", "FRONT" };
 static int camMode = CAM_CHASE;
 static Camera3D cam = { 0 };
 static float orbitYaw = 0.7f, orbitPitch = 0.75f, orbitDist = 18.0f;
@@ -1009,7 +1011,25 @@ static float simSpeed = 1.0f;
 
 static int screenW = 960, screenH = 540;
 
-static Rectangle ButtonRect(int i) { return (Rectangle){ (float)(screenW - 3*84 - 10 + i*84), 10, 78, 30 }; }
+static Rectangle ButtonRect(int i) { return (Rectangle){ (float)(screenW - CAM_COUNT*84 - 10 + i*84), 10, 78, 30 }; }
+
+// 自車の前方カメラ（フロントガラス上部あたり、少し下向き）。VLA の入力画像に相当する
+static RenderTexture2D frontRT = { 0 };
+static int frontW = 0, frontH = 0;
+static unsigned char *frontPixels = NULL;   // vla_capture() の結果（RGBA、上から下）
+static long frameNo = 0;
+
+static Camera3D FrontCamera(const Car *ego)
+{
+    Vector3 f = ego->fwd;
+    Camera3D c = { 0 };
+    c.position = (Vector3){ ego->pos.x + f.x*ego->len*0.12f, 0.155f, ego->pos.z + f.z*ego->len*0.12f };
+    c.target = (Vector3){ c.position.x + f.x*4.0f, 0.03f, c.position.z + f.z*4.0f };
+    c.up = (Vector3){ 0, 1, 0 };
+    c.fovy = 50;
+    c.projection = CAMERA_PERSPECTIVE;
+    return c;
+}
 
 static bool UiButton(Rectangle r, const char *label, bool active)
 {
@@ -1033,6 +1053,8 @@ static void UpdateCameraMode(float dt)
         chasePos = Vector3Lerp(chasePos, wantPos, k);
         chaseTarget = Vector3Lerp(chaseTarget, wantTgt, k);
         cam.position = chasePos; cam.target = chaseTarget; cam.fovy = 55;
+    } else if (camMode == CAM_FRONT) {
+        cam = FrontCamera(ego);
     } else if (camMode == CAM_TOP) {
         cam.target = ego->pos;
         cam.position = Vector3Add(ego->pos, (Vector3){ 0.01f, 7.0f, 2.2f });
@@ -1058,6 +1080,132 @@ static void UpdateCameraMode(float dt)
     }
 }
 
+static void DrawWorldBody(bool overlays, bool drawEgo, const Seg *segs, int ns, int egoNode, int egoDir)
+{
+    const Car *ego = &cars[0];
+    DrawPlane((Vector3){ (MAP - 1)*0.5f, -0.01f, (MAP - 1)*0.5f }, (Vector2){ MAP + 6.0f, MAP + 6.0f }, (Color){ 104, 160, 92, 255 });
+    if (!(dbg & 1)) for (int i = 0; i < instCount; i++) {
+        float d = CullSphere(inst[i].center, inst[i].radius);
+        if (d < 0) continue;
+        if (inst[i].box && d > (inst[i].box->flat ? lodDistBuilding : lodDistHouse)) { DrawHouseBox(inst[i].box, inst[i].pos, inst[i].rot, inst[i].scale); continue; }
+        Model *m = inst[i].m;
+        DrawModelEx(*m, inst[i].pos, (Vector3){ 0, 1, 0 }, inst[i].rot, (Vector3){ inst[i].scale, inst[i].scale, inst[i].scale }, WHITE);
+    }
+    if (!(dbg & 2)) DrawSignals(egoNode, egoDir);
+
+    if (overlays) {
+    // 予定経路
+    Vector3 path[96];
+    int np = 0;
+    for (int k = 0; k < ns && np < 96; k++) {
+        float s0 = (k == 0) ? ego->s : 0;
+        for (float s = s0; s <= segs[k].len && np < 96; s += 0.12f) {
+            Vector3 p = SegPoint(&segs[k], s, NULL); p.y = 0.03f;
+            path[np++] = p;
+        }
+    }
+    DrawRibbon(path, np, 0.1f, (Color){ 0, 230, 140, 200 });
+    }
+
+    // 周辺検知
+    for (int i = 0; i < carCount; i++) {
+        float cd = CullSphere(Vector3Add(cars[i].pos, (Vector3){ 0, 0.12f, 0 }), cars[i].len*0.6f);
+        if (cd >= 0 && !(dbg & 4) && (i != 0 || drawEgo)) DrawCarModel(&cars[i], cd);
+        if (i == 0 || !overlays) continue;
+        float d = Vector3Distance(cars[i].pos, ego->pos);
+        if (d < 3.5f) {
+            Color col = (i == ego->leader) ? (Color){ 255, 60, 60, 255 } : (d < 1.6f ? (Color){ 255, 210, 0, 255 } : (Color){ 0, 220, 255, 255 });
+            DrawOrientedBox(&cars[i], col);
+        }
+    }
+    // 歩行者（自車の近くは橙の検知枠）
+    for (int i = 0; i < pedCount; i++) {
+        float cd = CullSphere(Vector3Add(peds[i].pos, (Vector3){ 0, 0.1f, 0 }), 0.15f);
+        if (cd >= 0 && !(dbg & 8)) DrawPed(&peds[i], cd);
+        if (overlays && Vector3Distance(peds[i].pos, ego->pos) < 3.5f) {
+            rlPushMatrix();
+            rlTranslatef(peds[i].pos.x, 0, peds[i].pos.z);
+            rlRotatef(atan2f(peds[i].fwd.x, peds[i].fwd.z)*RAD2DEG, 0, 1, 0);
+            DrawCubeWires((Vector3){ 0, 0.11f, 0 }, 0.12f, 0.23f, 0.09f, (Color){ 255, 150, 30, 255 });
+            rlPopMatrix();
+        }
+    }
+    if (!overlays) return;
+    if (drawEgo) DrawOrientedBox(ego, (Color){ 0, 255, 140, 255 });
+    DrawCircle3D((Vector3){ ego->pos.x, 0.025f, ego->pos.z }, 3.5f, (Vector3){ 1, 0, 0 }, 90, (Color){ 0, 220, 255, 120 });
+}
+
+// 3D の街を描く。overlays=false はカメラ生画像（経路や検知枠なし）、drawEgo=false は自車を描かない
+static void DrawWorld(Camera3D c, float aspect, bool overlays, bool drawEgo, const Seg *segs, int ns, int egoNode, int egoDir)
+{
+    PrepareCull(c, aspect);
+    BeginMode3D(c);
+    DrawWorldBody(overlays, drawEgo, segs, ns, egoNode, egoDir);
+    EndMode3D();
+}
+
+static bool InFrontOfCam(Vector3 p)
+{
+    return Vector3DotProduct(Vector3Subtract(p, cam.position), Vector3Subtract(cam.target, cam.position)) > 0;
+}
+
+static void RenderFrontCamera(const Seg *segs, int ns, int egoNode, int egoDir)
+{
+    BeginTextureMode(frontRT);
+    ClearBackground((Color){ 150, 200, 235, 255 });
+    DrawWorld(FrontCamera(&cars[0]), (float)frontW/frontH, false, false, segs, ns, egoNode, egoDir);
+    EndTextureMode();
+}
+
+//----------------------------------------------------------------------------------
+// VLA 用の外部 API（JS から Module._vla_xxx() で呼ぶ）
+//----------------------------------------------------------------------------------
+// 前方カメラを今の状態で描き、RGBA（上の行から、frontW*frontH*4 バイト）へのポインタを返す
+EXPORT unsigned char *vla_capture(void)
+{
+    if (frontW <= 0) return NULL;
+    const Car *ego = &cars[0];
+    Seg segs[10];
+    int ns = BuildSegs(ego, segs, 10, 7.0f);
+    BeginTextureMode(frontRT);
+    ClearBackground((Color){ 150, 200, 235, 255 });
+    DrawWorld(FrontCamera(ego), (float)frontW/frontH, false, false, segs, ns, -1, 0);
+    rlDrawRenderBatchActive();
+    RL_FREE(frontPixels);
+    frontPixels = rlReadScreenPixels(frontW, frontH);   // FBO を読む（GL は下の行からなので上下反転される）
+    EndTextureMode();
+    if (rlGetVersion() == RL_OPENGL_SOFTWARE) {         // rlsw は元から上の行からなので反転を戻す
+        int stride = frontW*4;
+        unsigned char tmp[1280*4];
+        for (int y = 0; y < frontH/2; y++) {
+            unsigned char *a = frontPixels + y*stride, *b = frontPixels + (frontH - 1 - y)*stride;
+            memcpy(tmp, a, stride); memcpy(a, b, stride); memcpy(b, tmp, stride);
+        }
+    }
+    return frontPixels;
+}
+EXPORT int vla_width(void) { return frontW; }
+EXPORT int vla_height(void) { return frontH; }
+
+// 自車の状態を JSON で返す（速度 km/h、状態、先行車距離 m、信号、位置、向き）
+EXPORT const char *vla_state(void)
+{
+    const Car *ego = &cars[0];
+    int node = ego->onTurn ? -1 : LaneTo(ego->lane), dir = ego->lane%4;
+    const char *sig = "none";
+    if (node >= 0 && degree[node] >= 3) sig = (const char *[]){ "green", "yellow", "red" }[SignalState(node, dir)];
+    static char buf[512];
+    snprintf(buf, sizeof buf,
+        "{\"t\":%.2f,\"speed_kmh\":%.1f,\"state\":\"%s\",\"lead_gap_m\":%.1f,\"signal\":\"%s\",\"signal_dist_m\":%.1f,"
+        "\"x_m\":%.2f,\"z_m\":%.2f,\"heading_deg\":%.1f,\"in_intersection\":%s}",
+        simTime, ego->v*TILE_M*3.6f, STATE_NAME[ego->state], ego->leaderGap < 50 ? ego->leaderGap*TILE_M : -1.0f, sig,
+        node >= 0 ? (LANE_LEN - ego->s)*TILE_M : -1.0f, ego->pos.x*TILE_M, ego->pos.z*TILE_M,
+        atan2f(ego->fwd.x, -ego->fwd.z)*RAD2DEG, ego->onTurn ? "true" : "false");
+    return buf;
+}
+// 一時停止の切り替え（推論待ちの間に止めるなど）
+EXPORT void vla_pause(int p) { paused = p != 0; }
+
 //----------------------------------------------------------------------------------
 // メインループ
 //----------------------------------------------------------------------------------
@@ -1068,6 +1216,7 @@ static void UpdateDrawFrame(void)
     if (IsKeyPressed(KEY_ONE)) camMode = CAM_CHASE;
     if (IsKeyPressed(KEY_TWO)) camMode = CAM_ORBIT;
     if (IsKeyPressed(KEY_THREE)) camMode = CAM_TOP;
+    if (IsKeyPressed(KEY_FOUR)) camMode = CAM_FRONT;
     if (IsKeyPressed(KEY_SPACE)) paused = !paused;
 
     if (!paused) {
@@ -1085,63 +1234,20 @@ static void UpdateDrawFrame(void)
     int ns = BuildSegs(ego, segs, 10, 7.0f);
     int egoNode = ego->onTurn ? -1 : LaneTo(ego->lane), egoDir = ego->lane%4;
 
+    // 前方カメラ（ソフトウェア描画では 1 フレームおきに更新）
+    bool sw = rlGetVersion() == RL_OPENGL_SOFTWARE;
+    if (frontW > 0 && camMode != CAM_FRONT && (!sw || frameNo%2 == 0)) RenderFrontCamera(segs, ns, egoNode, egoDir);
+    frameNo++;
+
     BeginDrawing();
     ClearBackground((Color){ 150, 200, 235, 255 });
-    PrepareCull(cam, (float)screenW/screenH);
-    BeginMode3D(cam);
-        DrawPlane((Vector3){ (MAP - 1)*0.5f, -0.01f, (MAP - 1)*0.5f }, (Vector2){ MAP + 6.0f, MAP + 6.0f }, (Color){ 104, 160, 92, 255 });
-        if (!(dbg & 1)) for (int i = 0; i < instCount; i++) {
-            float d = CullSphere(inst[i].center, inst[i].radius);
-            if (d < 0) continue;
-            if (inst[i].box && d > (inst[i].box->flat ? lodDistBuilding : lodDistHouse)) { DrawHouseBox(inst[i].box, inst[i].pos, inst[i].rot, inst[i].scale); continue; }
-            Model *m = inst[i].m;
-            DrawModelEx(*m, inst[i].pos, (Vector3){ 0, 1, 0 }, inst[i].rot, (Vector3){ inst[i].scale, inst[i].scale, inst[i].scale }, WHITE);
-        }
-        if (!(dbg & 2)) DrawSignals(egoNode, egoDir);
-
-        // 予定経路
-        Vector3 path[96];
-        int np = 0;
-        for (int k = 0; k < ns && np < 96; k++) {
-            float s0 = (k == 0) ? ego->s : 0;
-            for (float s = s0; s <= segs[k].len && np < 96; s += 0.12f) {
-                Vector3 p = SegPoint(&segs[k], s, NULL); p.y = 0.03f;
-                path[np++] = p;
-            }
-        }
-        DrawRibbon(path, np, 0.1f, (Color){ 0, 230, 140, 200 });
-
-        // 周辺検知
-        for (int i = 0; i < carCount; i++) {
-            float cd = CullSphere(Vector3Add(cars[i].pos, (Vector3){ 0, 0.12f, 0 }), cars[i].len*0.6f);
-            if (cd >= 0 && !(dbg & 4)) DrawCarModel(&cars[i], cd);
-            if (i == 0) continue;
-            float d = Vector3Distance(cars[i].pos, ego->pos);
-            if (d < 3.5f) {
-                Color col = (i == ego->leader) ? (Color){ 255, 60, 60, 255 } : (d < 1.6f ? (Color){ 255, 210, 0, 255 } : (Color){ 0, 220, 255, 255 });
-                DrawOrientedBox(&cars[i], col);
-            }
-        }
-        // 歩行者（自車の近くは橙の検知枠）
-        for (int i = 0; i < pedCount; i++) {
-            float cd = CullSphere(Vector3Add(peds[i].pos, (Vector3){ 0, 0.1f, 0 }), 0.15f);
-            if (cd >= 0 && !(dbg & 8)) DrawPed(&peds[i], cd);
-            if (Vector3Distance(peds[i].pos, ego->pos) < 3.5f) {
-                rlPushMatrix();
-                rlTranslatef(peds[i].pos.x, 0, peds[i].pos.z);
-                rlRotatef(atan2f(peds[i].fwd.x, peds[i].fwd.z)*RAD2DEG, 0, 1, 0);
-                DrawCubeWires((Vector3){ 0, 0.11f, 0 }, 0.12f, 0.23f, 0.09f, (Color){ 255, 150, 30, 255 });
-                rlPopMatrix();
-            }
-        }
-        DrawOrientedBox(ego, (Color){ 0, 255, 140, 255 });
-        DrawCircle3D((Vector3){ ego->pos.x, 0.025f, ego->pos.z }, 3.5f, (Vector3){ 1, 0, 0 }, 90, (Color){ 0, 220, 255, 120 });
-    EndMode3D();
+    DrawWorld(cam, (float)screenW/screenH, true, camMode != CAM_FRONT, segs, ns, egoNode, egoDir);
 
     // 距離ラベル
     for (int i = 1; i < carCount; i++) {
         float d = Vector3Distance(cars[i].pos, ego->pos);
         if (d >= 3.5f) continue;
+        if (!InFrontOfCam(cars[i].pos)) continue;
         Vector2 sp = GetWorldToScreen(Vector3Add(cars[i].pos, (Vector3){ 0, 0.42f, 0 }), cam);
         if (sp.x < 0 || sp.y < 0 || sp.x > screenW || sp.y > screenH) continue;
         const char *t = TextFormat("#%02d %.0fm %.0fkm/h", i, d*TILE_M, cars[i].v*TILE_M*3.6f);
@@ -1153,6 +1259,7 @@ static void UpdateDrawFrame(void)
     for (int i = 0; i < pedCount; i++) {
         float d = Vector3Distance(peds[i].pos, ego->pos);
         if (d >= 3.5f) continue;
+        if (!InFrontOfCam(peds[i].pos)) continue;
         Vector2 sp = GetWorldToScreen(Vector3Add(peds[i].pos, (Vector3){ 0, 0.28f, 0 }), cam);
         if (sp.x < 0 || sp.y < 0 || sp.x > screenW || sp.y > screenH) continue;
         const char *t = TextFormat("PED %.0fm", d*TILE_M);
@@ -1183,8 +1290,19 @@ static void UpdateDrawFrame(void)
         DrawText(TextFormat("next signal: %s  (%.0f m)", sn[sg], (LANE_LEN - ego->s)*TILE_M), 18, py + 82, 14, sc[sg]);
     } else DrawText(ego->onTurn ? "in intersection" : "next: no signal", 18, py + 82, 14, LIGHTGRAY);
 
+    // 前方カメラのワイプ（クリックで FRONT 全画面に）
+    if (frontW > 0 && camMode != CAM_FRONT) {
+        float pw = screenW*0.3f, ph = pw*frontH/frontW;
+        Rectangle r = { screenW - pw - 10, 50, pw, ph };
+        DrawRectangle((int)r.x - 2, (int)r.y - 2, (int)pw + 4, (int)ph + 22, Fade(BLACK, 0.7f));
+        DrawTexturePro(frontRT.texture, (Rectangle){ 0, 0, (float)frontW, -(float)frontH }, r, (Vector2){ 0 }, 0, WHITE);
+        DrawText(TextFormat("FRONT CAMERA  %dx%d", frontW, frontH), (int)r.x + 4, (int)(r.y + ph + 4), 12, (Color){ 0, 255, 140, 255 });
+        if (CheckCollisionPointRec(GetMousePosition(), r) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) camMode = CAM_FRONT;
+    }
+    if (camMode == CAM_FRONT) DrawText("EGO FRONT CAMERA", screenW - 170, 48, 14, (Color){ 0, 255, 140, 255 });
+
     for (int i = 0; i < CAM_COUNT; i++) if (UiButton(ButtonRect(i), CAM_NAME[i], camMode == i)) camMode = i;
-    DrawText("1/2/3 or C: camera   drag/wheel: orbit   SPACE: pause", screenW - 410, screenH - 22, 12, (Color){ 30, 30, 40, 255 });
+    DrawText("1/2/3/4 or C: camera   drag/wheel: orbit   SPACE: pause", screenW - 420, screenH - 22, 12, (Color){ 30, 30, 40, 255 });
     EndDrawing();
 }
 
@@ -1246,6 +1364,10 @@ int main(void)
     SpawnCars(nCars);
     BuildPedGraph();
     SpawnPeds(nPeds);
+
+    // 前方カメラ（?fcam=幅 で解像度、0 でワイプなし。高さは 16:9）
+    frontW = Clamp(QueryParam(7, 320), 0, 1280); frontH = frontW*9/16;
+    if (frontW > 0) frontRT = LoadRenderTexture(frontW, frontH);
 
     cam.up = (Vector3){ 0, 1, 0 };
     cam.projection = CAMERA_PERSPECTIVE;
@@ -1311,6 +1433,11 @@ int main(void)
         for (int i = 0; i < 30; i++) UpdateDrawFrame();
         printf("cam %-5s dbg %d : %.1f ms/frame\n", CAM_NAME[m], dbg, (GetTime() - t0)/30*1000);
         TakeScreenshot(TextFormat("build/bench_%d.png", m));
+    }
+    {   // VLA API の確認: 前方カメラ画像と状態
+        unsigned char *px = vla_capture();
+        if (px) ExportImage((Image){ px, frontW, frontH, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 }, "build/vla_front.png");
+        printf("%s\n", vla_state());
     }
 #elif defined(__EMSCRIPTEN__)
     emscripten_set_main_loop(UpdateDrawFrame, 0, 1);
