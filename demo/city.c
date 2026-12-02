@@ -1091,7 +1091,7 @@ static void DrawWorldBody(bool overlays, bool drawEgo, const Seg *segs, int ns, 
         Model *m = inst[i].m;
         DrawModelEx(*m, inst[i].pos, (Vector3){ 0, 1, 0 }, inst[i].rot, (Vector3){ inst[i].scale, inst[i].scale, inst[i].scale }, WHITE);
     }
-    if (!(dbg & 2)) DrawSignals(egoNode, egoDir);
+    if (!(dbg & 2)) DrawSignals(overlays ? egoNode : -1, egoDir);   // 検出枠はオーバーレイ扱い
 
     if (overlays) {
     // 予定経路
