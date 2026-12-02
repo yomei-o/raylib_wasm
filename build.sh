@@ -59,3 +59,6 @@ for v in gl sw; do
   build_app balls $v
   build_app city $v -O3 -s FORCE_FILESYSTEM=1 --pre-js build/assets_loader.js
 done
+
+# キャッシュ対策: loader.js がこの ID を js/wasm/data の URL に付ける
+date +%Y%m%d%H%M%S > docs/build_id.txt

@@ -1037,6 +1037,11 @@ static void UpdateCameraMode(float dt)
         cam.target = ego->pos;
         cam.position = Vector3Add(ego->pos, (Vector3){ 0.01f, 7.0f, 2.2f });
         cam.fovy = 45;
+        if (dbg & 32) {                       // 確認用: 街全体を真上から
+            cam.target = (Vector3){ (MAP - 1)*0.5f, 0, (MAP - 1)*0.5f };
+            cam.position = (Vector3){ (MAP - 1)*0.5f, 40, (MAP - 1)*0.5f + 0.01f };
+            cam.fovy = 27;
+        }
         if ((dbg & 16) && pedCount > 0) {     // 確認用: 歩行者 0 番を近くから見る
             cam.target = peds[0].pos;
             cam.position = Vector3Add(peds[0].pos, (Vector3){ 0.6f, 0.7f, 0.9f });
