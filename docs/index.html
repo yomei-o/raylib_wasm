@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raylib wasm demo</title>
+<style>
+  html, body { margin: 0; background: #0c0d14; color: #ccd; font-family: system-ui, sans-serif; }
+  main { display: flex; flex-direction: column; align-items: center; padding: 16px; gap: 10px; }
+  canvas { width: min(800px, 100vw - 32px); aspect-ratio: 800 / 450; background: #000; touch-action: none; outline: none; }
+  #info { font-size: 13px; opacity: .8; }
+  a { color: #8af; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="canvas" tabindex="1" oncontextmenu="event.preventDefault()"></canvas>
+  <div id="info">loading…</div>
+  <div id="info2" style="font-size:12px;opacity:.6">
+    <a href="?renderer=gl">WebGL版</a> / <a href="?renderer=sw">ソフトウェア版</a> / <a href="?">自動</a>
+  </div>
+</main>
+<script>
+// WebGL が使えるか判定（判定用の別キャンバスで試す。本番キャンバスで getContext すると 2D/WebGL が固定されてしまうため）
+function hasWebGL() {
+  try {
+    const c = document.createElement('canvas');
+    return !!(window.WebGLRenderingContext && (c.getContext('webgl') || c.getContext('experimental-webgl')));
+  } catch (e) { return false; }
+}
+
+const q = new URLSearchParams(location.search).get('renderer');
+const useGL = q === 'gl' ? true : q === 'sw' ? false : hasWebGL();
+const variant = useGL ? 'gl' : 'sw';
+const info = document.getElementById('info');
+info.textContent = `${useGL ? 'WebGL' : 'ソフトウェア'}版を読み込み中… ${q ? '(手動指定)' : '(自動判定: WebGL ' + (hasWebGL() ? 'あり' : 'なし') + ')'}`;
+
+const canvas = document.getElementById('canvas');
+const s = document.createElement('script');
+s.src = `raylib_${variant}.js`;
+s.onload = () => {
+  createRaylib({
+    canvas,
+    print: (t) => console.log(t),
+    printErr: (t) => console.warn(t),
+  }).then(() => {
+    info.textContent = `${useGL ? 'WebGL' : 'ソフトウェア'}版で実行中`;
+  }).catch((e) => {
+    info.textContent = '起動に失敗: ' + e;
+  });
+};
+document.body.appendChild(s);
+</script>
+</body>
+</html>
