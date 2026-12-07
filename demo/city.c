@@ -38,7 +38,8 @@ static int QueryParam(int which, int def) { static const char *names[] = { "CAM"
 #define LANES      (NODES*4)
 #define LANE_OFF   0.2f                     // 車線中心のずれ（道路中心から左へ）
 #define LANE_LEN   (BLOCK - 1.0f)           // 交差点タイルの端から次の交差点タイルの端まで
-#define CAR_SCALE  0.2f
+#define CAR_SCALE  0.16f                    // 車（幅 0.24 タイル ≒ 2.1 m）。車線 0.4 タイルに対してゆとりを持たせる
+#define CAR_BOX_W  0.19f                    // 当たり判定に使う車体の幅（少し小さめ）
 #define MAX_CARS   96
 #define TILE_M     8.75f
 #define TURN_SAMPLES 16
@@ -513,7 +514,7 @@ static Vector3 SegPoint(const Seg *g, float s, Vector3 *fwd)
 }
 
 // 追い越しで中央へ寄せる量（0..1）。s は passLane 上の車の中心
-#define PASS_SHIFT 0.26f
+#define PASS_SHIFT 0.11f
 static float PassProfile(const Car *c, float s, float *deriv)
 {
     float h = 0, dh = 0;
@@ -631,7 +632,7 @@ static void BuildLots(void)
 // 止まっている車: 路上駐車（lane >= 0）と駐車場の車（lane = -1）
 //----------------------------------------------------------------------------------
 #define MAX_PARKED 64
-#define PARK_OFF   0.06f                 // 路上駐車は車線の中心から歩道側へ寄せる
+#define PARK_OFF   0.11f                 // 路上駐車は車線の中心から歩道側へ寄せる
 #define PARK_WAIT_GAP 0.38f              // 追い越せないとき駐車車両の後ろで空ける距離（車線に収まるなら）
 #define PARK_MIN_GAP  0.2f
 typedef struct { int lane; float s; int model; float len; Vector3 pos, fwd; } Parked;
@@ -784,7 +785,7 @@ static bool OncomingTraffic(int m, int din, const Car *self)
 #define MAX_PEDS    120
 #define CORNER_OFF  0.44f       // コーナー（歩道の角）の位置
 #define CROSS_OFF   0.44f       // 歩行者が歩く線（横断歩道の縞 0.3〜0.4 の外縁。右折車の後部が振り出しても当たらない位置）
-#define PED_SCALE   0.32f
+#define PED_SCALE   0.27f
 #define PED_SPEED   0.16f       // タイル/秒 ≒ 1.4m/s
 enum { PL_SIDEWALK, PL_CROSSWALK, PL_JAYWALK };   // JAYWALK: ブロックの途中で道路を渡る（横断歩道なし）
 typedef struct { int to, type, node, arm; } PedLink;
@@ -1000,7 +1001,7 @@ static bool EgoBlocksPed(const Ped *p)
     Vector3 ahead = Vector3Add(p->pos, Vector3Scale(p->fwd, 0.1f));
     Vector3 r = Vector3Subtract(ahead, e->pos);
     float lon = Vector3DotProduct(r, e->fwd), lat = fabsf(r.x*e->fwd.z - r.z*e->fwd.x);
-    return fabsf(lon) < e->len*0.5f + 0.12f && lat < 0.27f;
+    return fabsf(lon) < e->len*0.5f + 0.12f && lat < 0.24f;
 }
 
 static void UpdatePed(Ped *p, float dt)
@@ -1265,7 +1266,7 @@ static void PassWindow(const Car *c, const Parked *P, float cs, float *A, float 
 }
 
 // 追い越し車が対向車線の車とぶつからなくなる位置（戻しの途中、寄せが 0.38 を切るところ）
-static float PassClearS(const Car *p) { return p->passC + 0.62f*(p->passD - p->passC); }
+static float PassClearS(const Car *p) { return p->passC + 0.15f*(p->passD - p->passC); }
 
 // lane に入ろうとしている車にとって、反対車線で追い越し中の車が邪魔になるか
 static bool PasserBlocks(int lane, const Car *self)
@@ -1295,6 +1296,8 @@ static bool PassClear(const Car *c, const Seg *g, const Parked *P)
         else if (!o->onTurn && LaneTo(o->lane) == m && o->route[0] == Opp(d) && o->lane%4 != d) { front = LANE_LEN + TurnLen(m, o->lane%4, Opp(d)) + LANE_LEN - o->s - o->len*0.5f; rear = 1e9f; }
         else continue;
         if (rear < A - 0.3f) continue;                                  // もうすれ違った
+        // 寄せ 0.11 なら（斜めになっている間も）対向車とすれ違える。対向車が追い越し中のときだけ待つ
+        if (!(o->passIdx >= 0 && o->passLane == O)) continue;
         if (front - LaneV(o)*T - 0.2f < D + 0.1f) return false;
     }
     // 追い越した先で止まることになりそうなら始めない（前の車が遅い・止まっている）
@@ -1517,8 +1520,8 @@ static void DrawPed(const Ped *p, float camDist)
         rlPushMatrix();
         rlTranslatef(p->pos.x, 0, p->pos.z);
         rlRotatef(yaw, 0, 1, 0);
-        DrawShadedBox((Vector3){ 0, 0.07f, 0 }, 0.07f, 0.12f, 0.05f, b->wall, true);
-        DrawShadedBox((Vector3){ 0, 0.16f, 0 }, 0.06f, 0.06f, 0.06f, (Color){ 240, 200, 170, 255 }, true);
+        DrawShadedBox((Vector3){ 0, 0.06f, 0 }, 0.06f, 0.10f, 0.045f, b->wall, true);
+        DrawShadedBox((Vector3){ 0, 0.135f, 0 }, 0.05f, 0.05f, 0.05f, (Color){ 240, 200, 170, 255 }, true);
         rlPopMatrix();
         return;
     }
@@ -1700,7 +1703,7 @@ static Camera3D FrontCamera(const Car *ego)
 {
     Vector3 f = ego->fwd;
     Camera3D c = { 0 };
-    c.position = (Vector3){ ego->pos.x + f.x*ego->len*0.12f, 0.155f, ego->pos.z + f.z*ego->len*0.12f };
+    c.position = (Vector3){ ego->pos.x + f.x*ego->len*0.12f, 0.13f, ego->pos.z + f.z*ego->len*0.12f };
     c.target = (Vector3){ c.position.x + f.x*4.0f, 0.03f, c.position.z + f.z*4.0f };
     c.up = (Vector3){ 0, 1, 0 };
     c.fovy = 2*atanf(tanf(frontHFov*0.5f*DEG2RAD)*9/16)*RAD2DEG;   // 16:9 の水平画角から垂直画角へ
@@ -1834,7 +1837,7 @@ static void DrawWorldBody(bool overlays, bool drawEgo, const Seg *segs, int ns, 
             rlPushMatrix();
             rlTranslatef(peds[i].pos.x, 0, peds[i].pos.z);
             rlRotatef(atan2f(peds[i].fwd.x, peds[i].fwd.z)*RAD2DEG, 0, 1, 0);
-            DrawCubeWires((Vector3){ 0, 0.11f, 0 }, 0.12f, 0.23f, 0.09f, (Color){ 255, 150, 30, 255 });
+            DrawCubeWires((Vector3){ 0, 0.095f, 0 }, 0.1f, 0.2f, 0.08f, (Color){ 255, 150, 30, 255 });
             rlPopMatrix();
         }
     }
@@ -2124,7 +2127,7 @@ int main(void)
                 if (cars[i].mode == CM_PARKED) continue;
                 Vector3 r = Vector3Subtract(peds[k].pos, cars[i].pos);
                 float lon = Vector3DotProduct(r, cars[i].fwd), lat = fabsf(r.x*cars[i].fwd.z - r.z*cars[i].fwd.x);
-                if (fabsf(lon) < cars[i].len*0.5f && lat < 0.15f) {
+                if (fabsf(lon) < cars[i].len*0.5f && lat < 0.12f) {
                     static float lastPh[MAX_PEDS][MAX_CARS];
                     bool fresh = simTime - lastPh[k][i] > 1.0f;
                     lastPh[k][i] = simTime;
@@ -2145,7 +2148,7 @@ int main(void)
                 lastPass[i] = cars[i].passIdx;
                 if (cars[i].mode == CM_PARKED) continue;
                 for (int j = i + 1; j < carCount; j++) if (cars[j].mode != CM_PARKED &&
-                    BoxOverlap(cars[i].pos, cars[i].fwd, cars[i].len*0.9f, 0.24f, cars[j].pos, cars[j].fwd, cars[j].len*0.9f, 0.24f)) {
+                    BoxOverlap(cars[i].pos, cars[i].fwd, cars[i].len*0.9f, CAR_BOX_W, cars[j].pos, cars[j].fwd, cars[j].len*0.9f, CAR_BOX_W)) {
                     static float lastBox[MAX_CARS][MAX_CARS];
                     bool fresh = simTime - lastBox[i][j] > 1.0f;
                     lastBox[i][j] = simTime;
@@ -2153,7 +2156,7 @@ int main(void)
                     if (boxHits < 12) printf("box t=%.1f #%d(lane %d turn %d s %.2f st %s pass %d mode %d) #%d(lane %d turn %d s %.2f st %s pass %d mode %d)\n", simTime, i, cars[i].lane, cars[i].onTurn, cars[i].s, STATE_NAME[cars[i].state], cars[i].passIdx, cars[i].mode, j, cars[j].lane, cars[j].onTurn, cars[j].s, STATE_NAME[cars[j].state], cars[j].passIdx, cars[j].mode);
                     boxHits++;
                 }
-                for (int j = 0; j < parkedCount; j++) if (BoxOverlap(cars[i].pos, cars[i].fwd, cars[i].len*0.9f, 0.24f, parked[j].pos, parked[j].fwd, parked[j].len*0.9f, 0.24f)) {
+                for (int j = 0; j < parkedCount; j++) if (BoxOverlap(cars[i].pos, cars[i].fwd, cars[i].len*0.9f, CAR_BOX_W, parked[j].pos, parked[j].fwd, parked[j].len*0.9f, CAR_BOX_W)) {
                     static float lastPk[MAX_CARS][MAX_PARKED];
                     bool fresh = simTime - lastPk[i][j] > 1.0f;
                     lastPk[i][j] = simTime;
